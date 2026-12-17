@@ -51,6 +51,8 @@ An hourly heartbeat (`state_update` with `heartbeat: true`) re-sends the current
 
 Each entity in a `state_update` or heartbeat payload carries `state` (including `unavailable` / `unknown` as-is), `available`, `attributes`, `last_changed`, `last_updated`, and `last_reported`. Use `last_reported` for liveness: it moves whenever the device reports, even if the value is unchanged (falls back to `last_updated` on HA < 2024.3). `last_changed` only moves when the value changes.
 
+Each entity also carries `device_last_seen`: when the radio last heard from the entity's device at all (Z-Wave JS devices only, else `null`). Sleepy Z-Wave devices such as ZCOMBO smoke/CO alarms wake up about once an hour but only send a Wake Up Notification, which changes no entity, so `last_reported` can sit still for days while the device is healthy. Whenever a device's Z-Wave JS **Last seen** sensor moves, a `state_update` with `liveness: true` re-sends that device's tracked entities with the new `device_last_seen`. Use the later of `last_reported` and `device_last_seen` for liveness. The **Last seen** sensor must be enabled on the device (a warning is logged if it is not).
+
 ## Managing Devices
 
 To add or remove monitored devices after setup:

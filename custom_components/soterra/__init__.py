@@ -21,7 +21,11 @@ from typing import Any
 import aiohttp
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, STATE_UNAVAILABLE
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.core import Event, HomeAssistant, ServiceCall, State, callback
 from homeassistant.helpers import (
     area_registry as ar,
@@ -90,9 +94,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: SoterraConfigEntry) -> b
         len(entity_ids),
     )
 
+    # Map each device to its Z-Wave JS "Last seen" sensor, if it has one.
+    # Sleepy Z-Wave devices (e.g. ZCOMBO smoke/CO alarms) wake up hourly but
+    # only send a Wake Up Notification, which updates no value entity, so
+    # last_seen is the only thing in HA that moves on those check-ins.
+    last_seen_by_device = _resolve_last_seen_entities(hass, selected_device_ids)
+
     # Initialise runtime state (publish tracking consumed by the sensor).
     runtime: dict[str, Any] = {
         "device_ids": selected_device_ids,
+        "last_seen_by_device": last_seen_by_device,
         "last_publish": None,
         "last_payload_type": None,
         "last_publish_count": 0,
@@ -103,6 +114,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: SoterraConfigEntry) -> b
     if entity_ids:
         runtime["unsub"] = _register_listeners(
             hass, entry, webhook_url, entity_ids
+        )
+    if entity_ids and last_seen_by_device:
+        runtime["unsub_last_seen"] = _register_last_seen_listeners(
+            hass, entry, webhook_url, entity_ids, last_seen_by_device
         )
 
     # Register hourly heartbeat / state sync — always, even with no entities.
@@ -185,6 +200,8 @@ async def async_unload_entry(
     if data:
         if "unsub" in data:
             data["unsub"]()
+        if "unsub_last_seen" in data:
+            data["unsub_last_seen"]()
         if "unsub_interval" in data:
             data["unsub_interval"]()
     await hass.config_entries.async_unload_platforms(entry, ["sensor"])
@@ -235,6 +252,41 @@ def _resolve_entity_ids(
     return entity_ids
 
 
+def _resolve_last_seen_entities(
+    hass: HomeAssistant, device_ids: list[str]
+) -> dict[str, str]:
+    """Map device_id -> its Z-Wave JS "Last seen" sensor entity_id.
+
+    Only Z-Wave JS devices have one. Devices whose sensor is disabled are
+    left out with a warning: without it their hourly wake-ups are invisible.
+    """
+    ent_reg = er.async_get(hass)
+    device_id_set = set(device_ids)
+    result: dict[str, str] = {}
+
+    for entry in ent_reg.entities.values():
+        if (
+            entry.platform != "zwave_js"
+            or entry.domain != "sensor"
+            or entry.device_id not in device_id_set
+            or not (
+                entry.translation_key == "last_seen"
+                or str(entry.unique_id).endswith(".statistics_last_seen")
+            )
+        ):
+            continue
+        if entry.disabled:
+            _LOGGER.warning(
+                "Soterra: %s is disabled; enable it so Soterra sees this "
+                "device's wake-ups between value reports",
+                entry.entity_id,
+            )
+            continue
+        result[entry.device_id] = entry.entity_id
+
+    return result
+
+
 # =========================================================================
 # State change listeners
 # =========================================================================
@@ -262,6 +314,52 @@ def _register_listeners(
         await _send_state_update(hass, entry, webhook_url, entity_id, new_state)
 
     return async_track_state_change_event(hass, entity_ids, _state_changed)
+
+
+@callback
+def _register_last_seen_listeners(
+    hass: HomeAssistant,
+    entry: SoterraConfigEntry,
+    webhook_url: str,
+    entity_ids: list[str],
+    last_seen_by_device: dict[str, str],
+) -> callback:
+    """Send a liveness update whenever a device's Last seen sensor moves.
+
+    Re-sends the device's tracked entities with the new ``device_last_seen``
+    so the backend can see wake-up heartbeats that change no entity value.
+    """
+    device_by_last_seen = {v: k for k, v in last_seen_by_device.items()}
+    ent_reg = er.async_get(hass)
+    entities_by_device: dict[str, list[str]] = {}
+    for entity_id in entity_ids:
+        ent = ent_reg.async_get(entity_id)
+        if ent and ent.device_id in last_seen_by_device:
+            entities_by_device.setdefault(ent.device_id, []).append(entity_id)
+
+    async def _last_seen_changed(event: Event) -> None:
+        new_state: State | None = event.data.get("new_state")
+        old_state: State | None = event.data.get("old_state")
+        if new_state is None or new_state.state in (
+            STATE_UNAVAILABLE,
+            STATE_UNKNOWN,
+        ):
+            return
+        if old_state is not None and old_state.state == new_state.state:
+            return
+
+        device_id = device_by_last_seen.get(event.data.get("entity_id", ""))
+        tracked = entities_by_device.get(device_id or "", [])
+        if not tracked:
+            return
+        _LOGGER.debug(
+            "Soterra liveness: device %s last seen %s", device_id, new_state.state
+        )
+        await _send_liveness_update(hass, entry, webhook_url, tracked)
+
+    return async_track_state_change_event(
+        hass, list(device_by_last_seen), _last_seen_changed
+    )
 
 
 # =========================================================================
@@ -319,13 +417,37 @@ def _last_reported(state: State) -> datetime:
     return getattr(state, "last_reported", None) or state.last_updated
 
 
-def _entity_payload(entity_id: str, state: State) -> dict[str, Any]:
+def _device_last_seen(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Return when the radio last heard from the entity's device, or None.
+
+    Read from the device's Z-Wave JS "Last seen" sensor (ISO 8601 string).
+    None for non-Z-Wave devices, or when the sensor has no value yet.
+    """
+    ent = er.async_get(hass).async_get(entity_id)
+    if ent is None or ent.device_id is None:
+        return None
+    for runtime in hass.data.get(DOMAIN, {}).values():
+        last_seen_eid = runtime.get("last_seen_by_device", {}).get(ent.device_id)
+        if last_seen_eid:
+            state = hass.states.get(last_seen_eid)
+            if state and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                return state.state
+            return None
+    return None
+
+
+def _entity_payload(
+    hass: HomeAssistant, entity_id: str, state: State
+) -> dict[str, Any]:
     """Build the per-entity dict shared by state_update and heartbeat payloads.
 
     ``last_reported`` lets the backend tell a silent device from a healthy
     one: heartbeats re-send HA's cached state, and ``last_changed`` only moves
     when the value changes. ``unavailable`` is passed through as-is, with an
     explicit ``available`` flag for convenience.
+
+    ``device_last_seen`` is when the radio last heard from the device at all,
+    including wake-ups that change no entity (Z-Wave JS only, else null).
     """
     attrs = state.attributes
     return {
@@ -336,6 +458,7 @@ def _entity_payload(entity_id: str, state: State) -> dict[str, Any]:
         "last_changed": state.last_changed.isoformat(),
         "last_updated": state.last_updated.isoformat(),
         "last_reported": _last_reported(state).isoformat(),
+        "device_last_seen": _device_last_seen(hass, entity_id),
     }
 
 
@@ -436,11 +559,40 @@ async def _send_state_update(
     """Send a real-time per-entity state update."""
     payload = {
         "type": "state_update",
-        "devices": [_entity_payload(entity_id, new_state)],
+        "devices": [_entity_payload(hass, entity_id, new_state)],
     }
 
     if await _post_webhook(webhook_url, payload):
         _record_publish(hass, entry, "state_update", 1)
+
+
+async def _send_liveness_update(
+    hass: HomeAssistant,
+    entry: SoterraConfigEntry,
+    webhook_url: str,
+    entity_ids: list[str],
+) -> None:
+    """Send one device's entities after a wake-up with no value change.
+
+    Same shape as a state_update, tagged ``liveness: True``. Entity values
+    are HA's cached state; ``device_last_seen`` carries the new check-in.
+    """
+    devices = [
+        _entity_payload(hass, entity_id, state)
+        for entity_id in entity_ids
+        if (state := hass.states.get(entity_id)) is not None
+    ]
+    if not devices:
+        return
+
+    payload = {
+        "type": "state_update",
+        "liveness": True,
+        "devices": devices,
+    }
+
+    if await _post_webhook(webhook_url, payload):
+        _record_publish(hass, entry, "liveness", len(devices))
 
 
 async def _send_periodic_sync(
@@ -463,7 +615,7 @@ async def _send_periodic_sync(
         if state is None:
             continue
 
-        devices.append(_entity_payload(entity_id, state))
+        devices.append(_entity_payload(hass, entity_id, state))
 
     # Logged at INFO so the user can see every attempt — distinguishes
     # "task not firing" (no log line) from "task firing but POST failing"
